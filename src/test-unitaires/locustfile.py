@@ -1,6 +1,7 @@
 """Test de charge Oracle LoreKeeper — 20 utilisateurs simultanés.
 Lancement : locust --headless -u 20 -r 2 --run-time 60s --host http://127.0.0.1:8000
 """
+import os
 import random
 from locust import HttpUser, task, between
 
@@ -23,12 +24,19 @@ QUESTIONS = [
     "Qui est Emir dans le lore ?",
 ]
 
-# JWT de test — récupéré depuis les DevTools
-TEST_JWT = "REDACTED_JWT"
+# Prefer a short-lived bearer token from env.
+# If not provided, use guest mode header (requires ALLOW_GUEST_MODE=true).
+TEST_JWT = os.getenv("LOCUST_BEARER_TOKEN", "").strip()
+TEST_GUEST_ID = os.getenv("LOCUST_GUEST_ID", "guest_locust_test")
 
 
 class LoreKeeperUser(HttpUser):
     wait_time = between(1, 4)  # délai réaliste entre les questions
+
+    def _auth_headers(self):
+        if TEST_JWT:
+            return {"Authorization": f"Bearer {TEST_JWT}"}
+        return {"x-local-guest-id": TEST_GUEST_ID}
 
     @task
     def ask_question(self):
@@ -36,7 +44,7 @@ class LoreKeeperUser(HttpUser):
         with self.client.post(
             "/api/ask",
             json={"question": question, "session_id": ""},
-            headers={"Authorization": f"Bearer {TEST_JWT}"},
+            headers=self._auth_headers(),
             stream=True,
             catch_response=True,
             timeout=30,
