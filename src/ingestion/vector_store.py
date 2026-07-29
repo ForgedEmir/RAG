@@ -36,6 +36,20 @@ _QDRANT_AUTO_RECREATE_ON_DIM_MISMATCH = os.getenv(
 _QDRANT_VECTOR_SIZE_OVERRIDE = os.getenv("QDRANT_VECTOR_SIZE")
 _FASTEMBED_CACHE_PATH = os.getenv("FASTEMBED_CACHE_PATH", "/tmp/fastembed_cache")
 
+# WHY (Bug 3A): in multi-tenant mode, the embedded local Qdrant (path-based)
+# does NOT support multiple workers or replicas - each worker gets its own
+# file-locked instance and they corrupt each other. Force operators to use
+# a remote Qdrant (QDRANT_URL) when MULTI_TENANT=true is set.
+_MULTI_TENANT_MODE = os.getenv("MULTI_TENANT", "false").lower() == "true"
+if _MULTI_TENANT_MODE and not _QDRANT_URL:
+    raise RuntimeError(
+        "QDRANT_URL is required when MULTI_TENANT=true. "
+        "The embedded local Qdrant (path-based) does not support multiple "
+        "workers or replicas and will silently corrupt data. "
+        "Set QDRANT_URL (and QDRANT_API_KEY) to a remote Qdrant instance, "
+        "or set MULTI_TENANT=false for single-tenant development."
+    )
+
 # Singletons — created once
 _embeddings: Optional[FastEmbedEmbeddings] = None
 _client: Optional[QdrantClient] = None

@@ -15,6 +15,8 @@ def reset_search_state():
     # Per-tenant BM25 caches
     search_module._bm25_indexes = {}
     search_module._bm25_corpus_per_tid = {}
+    # WHY (Bug 1+3B): reset Redis version tracking too so tests start clean.
+    search_module._bm25_versions = {}
     
     # Semantic cache reset (Redis or Mock)
     try:

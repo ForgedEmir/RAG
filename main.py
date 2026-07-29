@@ -15,6 +15,16 @@ from src.config.features import apply_feature_profile, env_bool
 apply_feature_profile()
 _is_dev = os.getenv("ENV", "production").lower() == "development"
 
+# WHY (Bug 3A): in multi-tenant mode, the embedded local Qdrant is forbidden
+# (it does not survive multi-worker / multi-replica). The actual guard is in
+# vector_store.py (raises at import). Here we just log the active mode so the
+# operator sees it in startup logs.
+_multi_tenant = os.getenv("MULTI_TENANT", "false").lower() == "true"
+if _multi_tenant:
+    print(f"[STARTUP] MULTI_TENANT=true - Qdrant cloud URL required: {os.getenv('QDRANT_URL', 'MISSING')}", flush=True)
+else:
+    print("[STARTUP] MULTI_TENANT=false (or unset) - single-tenant / dev mode", flush=True)
+
 # Sentry (optionnel)
 if dsn := os.getenv("SENTRY_DSN"):
     import sentry_sdk

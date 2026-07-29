@@ -452,6 +452,11 @@ def _save_bm25_corpus(documents: List[Document]) -> None:
 
     Each entry carries a tenant_id field so the search layer can filter
     cross-tenant before scoring (multi-tenant isolation).
+
+    WHY (Bug 1 + Bug 3B): the corpus is published to Redis (keyed per tenant)
+    so that ALL workers - even on different containers/replicas - share the
+    same BM25 source of truth. Local file write is kept as a resilience
+    fallback if Redis is unavailable.
     """
     os.makedirs(os.path.dirname(BM25_CORPUS_FILE), exist_ok=True)
     corpus = []
@@ -476,11 +481,61 @@ def _save_bm25_corpus(documents: List[Document]) -> None:
             os.remove(tmp_path)
     logger.info(f"BM25 corpus saved ({len(corpus)} chunks).")
 
+    # WHY (Bug 1+3B): publish to Redis so other workers/replicas can share it.
+    _publish_bm25_to_redis(corpus)
+
     try:
         from src.search.search import invalidate_bm25_cache
         invalidate_bm25_cache()
     except Exception as e:
         logger.warning(f"Could not invalidate BM25 cache: {e}")
+
+
+def _publish_bm25_to_redis(corpus: list) -> None:
+    """Publish the BM25 corpus to Redis, grouped by tenant_id.
+
+    WHY (Bug 1 + Bug 3B): the local bm25_corpus.json file is only visible to
+    workers on the same container. In multi-worker / multi-replica setups,
+    each worker would otherwise build its BM25 index from its own (possibly
+    stale) local file. Redis becomes the shared source of truth.
+
+    Keys written per tenant:
+      - bm25:corpus:{tenant_id}  = JSON array of chunks for this tenant
+      - bm25:version:{tenant_id} = monotonic int, INCR-ed on every publish
+
+    Fail-open: if Redis is unavailable, the local file (already written by
+    the caller) remains the fallback. Workers will load from it as before.
+
+    Write order: SET corpus BEFORE INCR version. This way, when a worker
+    sees version N+1, the corpus N+1 is already in place (no torn reads).
+    """
+    r = _get_redis()
+    if r is None:
+        logger.debug("BM25 Redis publish skipped: Redis unavailable.")
+        return
+    try:
+        # Group corpus by tenant_id (one Redis key per tenant).
+        per_tenant: dict = {}
+        for entry in corpus:
+            tid = entry.get("tenant_id", "") if isinstance(entry, dict) else ""
+            per_tenant.setdefault(tid, []).append(entry)
+
+        # Atomic pipeline: SET corpus + INCR version for each tenant.
+        pipe = r.pipeline()
+        for tid, chunks in per_tenant.items():
+            # WHY: cap TTL to avoid unbounded growth from abandoned tenants.
+            # 7 days is generous - any active tenant re-indexes daily via watcher.
+            pipe.set(f"bm25:corpus:{tid}", json.dumps(chunks), ex=604800)
+            pipe.incr(f"bm25:version:{tid}")
+            pipe.expire(f"bm25:version:{tid}", 604800)
+        pipe.execute()
+        logger.info(
+            "BM25 corpus published to Redis (%d tenant(s), %d chunks total).",
+            len(per_tenant), len(corpus),
+        )
+    except Exception as e:
+        # Fail-open: local file is already written, workers will fall back to it.
+        logger.warning(f"BM25 Redis publish failed (falling back to local file): {e}")
 
 
 def bootstrap_bm25_from_qdrant(output_path: str) -> bool:
@@ -533,6 +588,18 @@ def bootstrap_bm25_from_qdrant(output_path: str) -> bool:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         logger.info("BM25 corpus rebuilt from Qdrant (%d chunks).", len(corpus))
+        # WHY (Bug 1+3B): publish to Redis so other workers/replicas share it.
+        _publish_bm25_to_redis(corpus)
+        # WHY: invalidate the in-memory cache so workers reload the freshly
+        # rebuilt corpus on next search. _save_bm25_corpus does this already,
+        # but bootstrap_bm25_from_qdrant was missing this call - meaning workers
+        # that had loaded an old (or empty) corpus into memory never refreshed it
+        # after the bootstrap rebuild.
+        try:
+            from src.search.search import invalidate_bm25_cache
+            invalidate_bm25_cache()
+        except Exception as e:
+            logger.warning("Could not invalidate BM25 cache after bootstrap: %s", e)
         return True
     except Exception as e:
         logger.warning("Could not bootstrap BM25 from Qdrant: %s", e)

@@ -20,6 +20,11 @@ from src.ingestion.vector_store import get_store, search
 
 logger = logging.getLogger(__name__)
 
+# WHY (Bug 1+3B): how often to check Redis for a new BM25 corpus version.
+# 30s = max staleness window. Lower = more Redis calls. Higher = slower
+# propagation of new uploads to BM25 search results.
+_BM25_REDIS_CHECK_INTERVAL = float(os.getenv("BM25_REDIS_CHECK_INTERVAL", "30"))
+
 # Path and cache constants
 _BM25_CORPUS_FILE = os.path.join(os.path.dirname(__file__), "..", "ingestion", "qdrant_db", "bm25_corpus.json")
 _CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "300"))
@@ -126,8 +131,62 @@ _bm25_missing_warned: bool = False
 _bm25_indexes:        Dict[str, BM25Okapi]              = {}  # tenant_id -> BM25Okapi
 _bm25_corpus_per_tid: Dict[str, List[Dict[str, Any]]]  = {}  # tenant_id -> corpus subset
 
+# WHY (Bug 1+3B): per-tenant version tracking for Redis-based cache invalidation.
+# Each entry: (version_int_or_None, last_check_unix_ts).
+# - version_int_or_None = the Redis bm25:version:{tenant_id} value we last saw.
+#   None means we have not yet checked Redis for this tenant.
+# - last_check_unix_ts = when we last called Redis GET for the version.
+# Used to throttle Redis checks to once per _BM25_REDIS_CHECK_INTERVAL seconds.
+_bm25_versions: Dict[str, Tuple[Optional[int], float]] = {}
+
 _reranker = None
 _reranker_lock = threading.Lock()
+
+
+def _get_redis_sync():
+    """Return the singleton sync Redis client from run.py, or None if unavailable.
+
+    WHY (Bug 1+3B): we reuse the same client as run.py._get_redis() so there
+    is exactly one connection pool per worker for BM25-related operations.
+    """
+    try:
+        from src.ingestion.run import _get_redis
+        return _get_redis()
+    except Exception:
+        return None
+
+
+def _check_redis_bm25_version(tenant_id: str) -> Optional[int]:
+    """Return the current Redis version for the tenant's BM25 corpus, or None.
+
+    WHY (Bug 1+3B): each /api/ask call checks this to decide if the local
+    BM25Okapi cache is still valid. Returns None if Redis is unavailable
+    or the tenant has no version key yet (cold start).
+    """
+    r = _get_redis_sync()
+    if r is None:
+        return None
+    try:
+        raw = r.get(f"bm25:version:{tenant_id}")
+        return int(raw) if raw is not None else None
+    except Exception:
+        return None
+
+
+def _fetch_redis_bm25_corpus(tenant_id: str) -> Optional[List[Dict[str, Any]]]:
+    """Fetch the BM25 corpus for one tenant from Redis, or None if unavailable."""
+    r = _get_redis_sync()
+    if r is None:
+        return None
+    try:
+        raw = r.get(f"bm25:corpus:{tenant_id}")
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, list) else None
+    except Exception as e:
+        logger.warning(f"BM25 Redis corpus fetch failed for tenant={tenant_id or 'default'}: {e}")
+        return None
 
 
 def _strip_fr_suffix(token: str) -> str:
@@ -197,6 +256,7 @@ def get_pipeline_stats() -> Dict[str, Any]:
         "bm25_chunks":          len(_bm25_corpus),
         "bm25_loaded":          _bm25_loaded,
         "bm25_tenants_loaded":  len(_bm25_indexes),
+        "bm25_redis_enabled":   _get_redis_sync() is not None,
         "reranker_enabled":     _RERANKER_ENABLED,
         "cache_hit_rate":       round(_pipeline_stats["cache_hits"] / max(_pipeline_stats["total_queries"], 1) * 100),
     }
@@ -374,10 +434,11 @@ def _load_bm25() -> None:
 def _get_bm25_for_tenant(tenant_id: str) -> Tuple[Optional[BM25Okapi], List[Dict[str, Any]]]:
     """Return (BM25Okapi, corpus_subset) for ONE tenant.
 
-    The BM25Okapi is built lazily on first access and cached until the corpus
-    is invalidated. This way IDF weights are computed only on the tenant's
-    chunks, preventing a big tenant from skewing the term frequencies of a
-    small one.
+    The BM25Okapi is built lazily on first access and cached. On subsequent
+    calls, we check Redis every _BM25_REDIS_CHECK_INTERVAL (30s default) for
+    a version bump. If the Redis version is newer than our local cache, we
+    re-fetch the corpus from Redis and rebuild the index. This way every
+    worker / replica shares the same source of truth (Bug 1+3B fix).
 
     Args:
         tenant_id: Tenant scope. Empty string = default/global tenant.
@@ -385,6 +446,50 @@ def _get_bm25_for_tenant(tenant_id: str) -> Tuple[Optional[BM25Okapi], List[Dict
     Returns:
         (BM25Okapi, corpus_subset) or (None, []) if the tenant has no chunks.
     """
+    # WHY (Bug 1+3B): throttle Redis version checks to once per 30s per tenant.
+    # This avoids a Redis GET on every /api/ask call while keeping staleness bounded.
+    now = time.time()
+    cached_version, last_check_ts = _bm25_versions.get(tenant_id, (None, 0.0))
+    redis_version = None
+    if (now - last_check_ts) >= _BM25_REDIS_CHECK_INTERVAL:
+        redis_version = _check_redis_bm25_version(tenant_id)
+        _bm25_versions[tenant_id] = (redis_version, now)
+
+    # Case 1: cache hit AND Redis version unchanged (or Redis unavailable).
+    # Return the cached BM25Okapi directly - fastest path.
+    if tenant_id in _bm25_indexes:
+        if redis_version is None or redis_version == cached_version:
+            return _bm25_indexes[tenant_id], _bm25_corpus_per_tid.get(tenant_id, [])
+        # WHY: Redis version changed -> fall through to rebuild below.
+        logger.info(
+            f"BM25 cache stale for tenant={tenant_id or 'default'} "
+            f"(local={cached_version}, redis={redis_version}) -> rebuilding."
+        )
+
+    # Case 2: cache miss OR Redis version bump. Try Redis first (shared source of truth).
+    redis_corpus = _fetch_redis_bm25_corpus(tenant_id)
+    if redis_corpus is not None:
+        with _bm25_lock:
+            # Double-check after acquiring the lock (another thread may have built it)
+            if tenant_id in _bm25_indexes and (redis_version is None or redis_version == cached_version):
+                return _bm25_indexes[tenant_id], _bm25_corpus_per_tid.get(tenant_id, [])
+
+            try:
+                tokenized = [_tokenize_bm25(d.get("text", "")) or ["_empty_"] for d in redis_corpus]
+                index = BM25Okapi(tokenized)
+                _bm25_indexes[tenant_id] = index
+                _bm25_corpus_per_tid[tenant_id] = redis_corpus
+                _bm25_versions[tenant_id] = (redis_version, now)
+                logger.info(
+                    f"BM25 index built from Redis for tenant={tenant_id or 'default'} "
+                    f"({len(redis_corpus)} fragments, v={redis_version})."
+                )
+                return index, redis_corpus
+            except Exception as e:
+                logger.warning(f"Failed to build BM25 index from Redis for tenant={tenant_id or 'default'}: {e}")
+                # Fall through to local file fallback
+
+    # Case 3: Redis unavailable or fetch failed. Fall back to local file.
     if not _bm25_loaded:
         _load_bm25()
     if not _bm25_corpus_per_tid:
@@ -407,7 +512,7 @@ def _get_bm25_for_tenant(tenant_id: str) -> Tuple[Optional[BM25Okapi], List[Dict
             index = BM25Okapi(tokenized)
             _bm25_indexes[tenant_id] = index
             logger.debug(
-                f"BM25 index built for tenant={tenant_id or 'default'} "
+                f"BM25 index built from local file for tenant={tenant_id or 'default'} "
                 f"({len(subset)} fragments)."
             )
             return index, subset
@@ -417,7 +522,13 @@ def _get_bm25_for_tenant(tenant_id: str) -> Tuple[Optional[BM25Okapi], List[Dict
 
 
 def invalidate_bm25_cache() -> None:
-    """Resets the BM25 corpus and all per-tenant indexes to force a reload on next call."""
+    """Resets the BM25 corpus and all per-tenant indexes to force a reload on next call.
+
+    WHY (Bug 1+3B): also clears _bm25_versions so the next _get_bm25_for_tenant
+    call will re-check Redis for the current version, even if the 30s throttle
+    had not elapsed yet. This is called by _save_bm25_corpus / bootstrap_bm25
+    after a local write, so the local worker picks up the change immediately.
+    """
     global _bm25_corpus, _bm25_loaded, _bm25_missing_warned
     with _bm25_lock:
         _bm25_corpus = []
@@ -425,6 +536,7 @@ def invalidate_bm25_cache() -> None:
         _bm25_missing_warned = False
         _bm25_indexes.clear()
         _bm25_corpus_per_tid.clear()
+        _bm25_versions.clear()
 
 
 def _rrf(vector: List[Dict], bm25: List[Dict], k: int = RRF_K) -> Tuple[List[Dict], Dict[str, float]]:
