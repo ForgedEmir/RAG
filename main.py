@@ -15,15 +15,24 @@ from src.config.features import apply_feature_profile, env_bool
 apply_feature_profile()
 _is_dev = os.getenv("ENV", "production").lower() == "development"
 
-# WHY (Bug 3A): in multi-tenant mode, the embedded local Qdrant is forbidden
-# (it does not survive multi-worker / multi-replica). The actual guard is in
-# vector_store.py (raises at import). Here we just log the active mode so the
-# operator sees it in startup logs.
+# WHY (Bug 3A): the embedded local Qdrant is forbidden whenever the process
+# runs with multiple workers (WEB_CONCURRENCY>1) or MULTI_TENANT=true - it
+# does not survive multi-worker / multi-replica. The actual guard is in
+# vector_store.py (raises at import, checks both signals). Here we just log
+# the active mode so the operator sees it in startup logs.
 _multi_tenant = os.getenv("MULTI_TENANT", "false").lower() == "true"
-if _multi_tenant:
-    print(f"[STARTUP] MULTI_TENANT=true - Qdrant cloud URL required: {os.getenv('QDRANT_URL', 'MISSING')}", flush=True)
+try:
+    _web_concurrency = int(os.getenv("WEB_CONCURRENCY", "1") or "1")
+except ValueError:
+    _web_concurrency = 1
+if _multi_tenant or _web_concurrency > 1:
+    print(
+        f"[STARTUP] MULTI_TENANT={_multi_tenant}, WEB_CONCURRENCY={_web_concurrency} "
+        f"- Qdrant cloud URL required: {os.getenv('QDRANT_URL', 'MISSING')}",
+        flush=True,
+    )
 else:
-    print("[STARTUP] MULTI_TENANT=false (or unset) - single-tenant / dev mode", flush=True)
+    print("[STARTUP] single worker, MULTI_TENANT=false (or unset) - dev mode", flush=True)
 
 # Sentry (optionnel)
 if dsn := os.getenv("SENTRY_DSN"):

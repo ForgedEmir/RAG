@@ -38,16 +38,44 @@ _FASTEMBED_CACHE_PATH = os.getenv("FASTEMBED_CACHE_PATH", "/tmp/fastembed_cache"
 
 # WHY (Bug 3A): in multi-tenant mode, the embedded local Qdrant (path-based)
 # does NOT support multiple workers or replicas - each worker gets its own
-# file-locked instance and they corrupt each other. Force operators to use
-# a remote Qdrant (QDRANT_URL) when MULTI_TENANT=true is set.
+# file-locked instance and they corrupt each other.
+#
+# This guard is intentionally keyed off TWO signals, not just MULTI_TENANT:
+#
+# 1. MULTI_TENANT=true - explicit operator intent ("this is a real B2B
+#    deployment"), also used by scripts/start.sh's MCP_TENANT_ID guard.
+# 2. WEB_CONCURRENCY > 1 - the actual mechanical risk condition. This is
+#    what docker-compose.yml sets by default (WEB_CONCURRENCY=2) WITHOUT
+#    ever setting MULTI_TENANT or QDRANT_URL. If we only checked
+#    MULTI_TENANT, that default docker-compose.yml deployment would run 2
+#    gunicorn workers against a local embedded Qdrant and this guard would
+#    stay completely silent - the exact scenario it exists to catch.
+#
+# Checking WEB_CONCURRENCY makes the guard self-defending: it fires based
+# on how the process is actually being launched, not on an easily-forgotten
+# flag. MULTI_TENANT=true is kept as an explicit additional trigger for
+# operators who know they'll scale to multiple replicas later (each with
+# WEB_CONCURRENCY possibly =1), which WEB_CONCURRENCY alone can't catch.
+#
+# Neither signal is set in tests/local dev (both single-process, no env
+# vars set), so this does not affect pytest or `uvicorn main:app` locally.
 _MULTI_TENANT_MODE = os.getenv("MULTI_TENANT", "false").lower() == "true"
-if _MULTI_TENANT_MODE and not _QDRANT_URL:
+try:
+    _WEB_CONCURRENCY = int(os.getenv("WEB_CONCURRENCY", "1") or "1")
+except ValueError:
+    _WEB_CONCURRENCY = 1
+_MULTI_WORKER = _WEB_CONCURRENCY > 1
+
+if (_MULTI_TENANT_MODE or _MULTI_WORKER) and not _QDRANT_URL:
     raise RuntimeError(
-        "QDRANT_URL is required when MULTI_TENANT=true. "
-        "The embedded local Qdrant (path-based) does not support multiple "
-        "workers or replicas and will silently corrupt data. "
-        "Set QDRANT_URL (and QDRANT_API_KEY) to a remote Qdrant instance, "
-        "or set MULTI_TENANT=false for single-tenant development."
+        "QDRANT_URL is required: MULTI_TENANT="
+        f"{os.getenv('MULTI_TENANT', 'false')} and/or WEB_CONCURRENCY="
+        f"{_WEB_CONCURRENCY} indicate a multi-worker or multi-tenant "
+        "deployment. The embedded local Qdrant (path-based) does not "
+        "support multiple workers or replicas and will silently corrupt "
+        "data. Set QDRANT_URL (and QDRANT_API_KEY) to a remote Qdrant "
+        "instance, or set WEB_CONCURRENCY=1 and MULTI_TENANT=false for "
+        "single-worker/dev mode."
     )
 
 # Singletons — created once
