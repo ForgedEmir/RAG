@@ -12,6 +12,30 @@ services:
       timeout: 5s
       retries: 5
 
+  # WHY (Bug #1, fix follow-up to Vague 3): the app refuses to start with
+  # WEB_CONCURRENCY>1 unless QDRANT_URL points to a real Qdrant instance
+  # (embedded local Qdrant does not support multiple workers). This service
+  # provides that instance so `docker-compose up` works out of the box.
+  # Not exposed to the host (no `ports:`) - only reachable from the `app`
+  # container over the internal compose network, since Qdrant has no auth
+  # by default.
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: rabelia-qdrant
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # The official image intentionally does not ship curl (see
+      # qdrant/qdrant#4250), so a curl-based healthcheck silently never
+      # passes and depends_on:condition:service_healthy hangs forever.
+      # This bash /dev/tcp check matches Qdrant's own official
+      # tools/compose/docker-compose.yaml.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   app:
     build:
       context: .
@@ -26,6 +50,7 @@ services:
         required: false
     environment:
       REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
       ENV: ${ENV:-production}
       APP_ENV: ${APP_ENV:-production}
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
@@ -40,9 +65,12 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      qdrant:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
   redis_data:
   rabelia_data:
   fastembed_cache:
+  qdrant_data:

@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import tarfile
+import uuid
 import zipfile
 from fastapi import APIRouter, Depends, Request, UploadFile, File
 from fastapi.responses import JSONResponse, FileResponse
@@ -824,8 +825,21 @@ async def _resolve_file(tenant_id: str, safe_name: str) -> str | None:
             data = await supa.storage.from_("tenant-docs").download(f"{tenant_id}/{safe_name}")
             if data:
                 os.makedirs(os.path.dirname(local_path), exist_ok=True)
-                with open(local_path, "wb") as fh:
+                # WHY (Bug #9): writing directly to local_path with
+                # open(..., "wb") truncates it the instant open() succeeds.
+                # Two concurrent requests for the same missing file both
+                # download, and whichever opens second truncates the
+                # first's (possibly already-complete) write, corrupting
+                # the file for every future request until manually fixed.
+                # Writing to a unique temp file then os.replace() (atomic
+                # on POSIX, same filesystem) means every reader always
+                # sees either the old state or one complete write, never a
+                # torn one - same pattern already used for the BM25
+                # corpus write in ingestion/run.py.
+                tmp_path = f"{local_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                with open(tmp_path, "wb") as fh:
                     fh.write(data)
+                os.replace(tmp_path, local_path)
                 return local_path
     except Exception as e:
         logger.warning("[FILE] Supabase download failed for '%s/%s': %s", tenant_id, safe_name, e)
@@ -1142,6 +1156,16 @@ async def create_tenant(request: Request):
 async def delete_tenant(tenant_id: str, request: Request):
     """Delete a tenant and its data."""
     require_monitoring(request)
+    # WHY (Bug #2): tenant_id was used unvalidated in a filesystem path
+    # before being passed to shutil.rmtree(). A crafted tenant_id like ".."
+    # (percent-encoded as %2e%2e to pass FastAPI's single-segment path
+    # routing) resolves to DATA_DIR's parent - the shared root of ALL
+    # tenants' data. tenants.id is UUID PRIMARY KEY in the schema, so a
+    # legitimate tenant_id is always a well-formed UUID; a UUID cannot
+    # contain "." or "/", which fully closes this off.
+    from src.monitoring.tracker import _is_valid_uuid
+    if not _is_valid_uuid(tenant_id):
+        return JSONResponse({"error": "Invalid tenant_id format."}, status_code=400)
     try:
         from src.monitoring.tracker import _get_client
         supa = await _get_client()
@@ -1157,6 +1181,15 @@ async def delete_tenant(tenant_id: str, request: Request):
             pass
         import shutil
         tenant_dir = os.path.join(DATA_DIR, tenant_id)
+        # Defense in depth: even though tenant_id is now validated as a
+        # UUID (making traversal mathematically impossible), confirm the
+        # resolved path still lives under DATA_DIR before ever calling
+        # rmtree on it. Costs nothing, protects against this check ever
+        # being weakened by a future refactor.
+        real_dir = os.path.realpath(tenant_dir)
+        real_root = os.path.realpath(DATA_DIR)
+        if os.path.commonpath([real_dir, real_root]) != real_root or real_dir == real_root:
+            return JSONResponse({"error": "Refusing to delete outside tenant data root."}, status_code=400)
         if os.path.exists(tenant_dir):
             shutil.rmtree(tenant_dir, ignore_errors=True)
         await supa.table("tenants").delete().eq("id", tenant_id).execute()

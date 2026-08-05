@@ -43,18 +43,40 @@ def _get_key(request: Request) -> str:
     return get_remote_address(request)
 
 def _resolve_storage_uri() -> str:
+    # WHY (Bug #5): this used to check Redis exactly once, at import time.
+    # If Redis wasn't ready yet at that specific instant (a boot-order
+    # race - e.g. depends_on:service_healthy flakiness), the worker
+    # permanently fell back to memory:// for its entire lifetime, never
+    # retrying even once Redis came up seconds later. Since slowapi/limits
+    # picks the storage backend once at Limiter() construction and doesn't
+    # support hot-swapping it, the fix is to retry briefly here rather
+    # than give up on the first failure - a few hundred ms of extra
+    # startup time is cheap insurance against silently doubling
+    # WEB_CONCURRENCY-many rate limits for the rest of the process's life.
+    # (Once RedisStorage is actually selected, redis-py's own connection
+    # pool auto-reconnects on later transient Redis outages - this retry
+    # only needs to cover the one-time startup decision.)
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url:
         return DEFAULT_STORAGE
-    try:
-        import redis
-        client = redis.Redis.from_url(redis_url, socket_connect_timeout=REDIS_TIMEOUT, socket_timeout=REDIS_TIMEOUT)
-        client.ping()
-        logger.info("Rate limit storage: Redis")
-        return redis_url
-    except Exception as exc:
-        logger.warning(f"Redis unavailable for rate limiting, falling back to memory: {exc}")
-        return DEFAULT_STORAGE
+    import time
+    import redis
+    attempts = max(1, int(os.getenv("REDIS_LIMITER_RETRY_ATTEMPTS", "3")))
+    backoff_seconds = float(os.getenv("REDIS_LIMITER_RETRY_BACKOFF", "1"))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            client = redis.Redis.from_url(redis_url, socket_connect_timeout=REDIS_TIMEOUT, socket_timeout=REDIS_TIMEOUT)
+            client.ping()
+            logger.info("Rate limit storage: Redis")
+            return redis_url
+        except Exception as exc:
+            last_exc = exc
+            if attempt < attempts:
+                logger.warning(f"Redis not ready for rate limiting (attempt {attempt}/{attempts}): {exc}")
+                time.sleep(backoff_seconds)
+    logger.warning(f"Redis unavailable for rate limiting after {attempts} attempts, falling back to memory: {last_exc}")
+    return DEFAULT_STORAGE
 
 limiter = Limiter(key_func=_get_key, storage_uri=_resolve_storage_uri())
 

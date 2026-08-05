@@ -112,8 +112,43 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- WHY (Bug #8): _get_or_create_conversation did a check-then-insert with no
+-- DB-level constraint backing it. Two concurrent /api/ask calls on the same
+-- session_id could both see "no existing row" and both INSERT, producing
+-- two conversation rows for one session_id and interleaved/garbled history.
+-- This UNIQUE constraint is what ON CONFLICT (session_id) in
+-- get_or_create_conversation() below relies on.
+-- NOTE FOR EXISTING DEPLOYMENTS: if this race has already happened, adding
+-- this constraint will fail on any duplicate session_id already in the
+-- table. Do not run this ALTER directly against a live database that
+-- predates this fix - use docs/migration_conversations_dedup.sql instead,
+-- which de-duplicates safely (reassigning messages before dropping the
+-- extra row) before adding the constraint.
+ALTER TABLE conversations ADD CONSTRAINT conversations_session_id_key UNIQUE (session_id);
+
 CREATE INDEX idx_conversations_user_id    ON conversations(user_id);
 CREATE INDEX idx_conversations_session_id ON conversations(session_id);
+
+-- WHY (Bug #8): a plain upsert(on_conflict="session_id") from Python would
+-- work for atomicity, but PostgREST's default merge-duplicates resolution
+-- overwrites ALL submitted columns on conflict - including user_id. That
+-- would let anyone who reuses/guesses another user's session_id reassign
+-- that conversation's ownership. This function inserts normally on the
+-- happy path, and on conflict does a no-op update (session_id to its own
+-- value) purely so RETURNING still yields the existing row's id - user_id
+-- is never touched on conflict.
+CREATE OR REPLACE FUNCTION get_or_create_conversation(p_session_id UUID, p_user_id UUID)
+RETURNS BIGINT AS $$
+DECLARE
+    v_id BIGINT;
+BEGIN
+    INSERT INTO conversations (session_id, user_id)
+    VALUES (p_session_id, p_user_id)
+    ON CONFLICT (session_id) DO UPDATE SET session_id = EXCLUDED.session_id
+    RETURNING id INTO v_id;
+    RETURN v_id;
+END;
+$$ LANGUAGE plpgsql;
 
 
 -- =========================

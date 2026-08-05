@@ -9,6 +9,7 @@ import logging
 import asyncio
 import time
 import hmac
+import uuid
 from collections import OrderedDict
 from typing import Optional
 
@@ -101,7 +102,16 @@ async def get_tenant_id(user_id: str) -> str:
         from src.monitoring.tracker import _get_client
         supa = await _get_client()
         if supa:
-            res = await supa.table("user_roles").select("tenant_id").eq("user_id", user_id).limit(1).execute()
+            # WHY (Bug #3): .limit(1) without ORDER BY returns an arbitrary
+            # row when a user belongs to multiple tenants (e.g. invited
+            # into a client's tenant after already owning their own) -
+            # Postgres/PostgREST does not guarantee row order otherwise.
+            # Ordering by created_at desc makes this deterministic: the
+            # most recently joined tenant wins, matching "another user's
+            # if invited" below.
+            res = await (supa.table("user_roles").select("tenant_id")
+                         .eq("user_id", user_id).order("created_at", desc=True)
+                         .limit(1).execute())
             if res.data and res.data[0]["tenant_id"] != user_id:
                 return res.data[0]["tenant_id"]
     except Exception as e:
@@ -156,8 +166,21 @@ async def get_current_user(
         )
         if guest_allowed:
             guest_id = (request.headers.get("x-local-guest-id") or "").strip()
+            # WHY (Bug #7): guest_id is a client-supplied header, trusted
+            # with only a prefix check. conversations.user_id is UUID NOT
+            # NULL - a guest_id whose suffix isn't a valid UUID makes the
+            # conversation insert fail silently later (caught broadly in
+            # tracker.py), so the user's Q&A streams fine but is never
+            # persisted. The real frontend (frontend/src/auth.js) always
+            # generates guest_<uuid> via crypto.randomUUID() or an
+            # equivalent UUID v4 fallback, so this never rejects legitimate
+            # traffic - only forged/malformed headers.
             if guest_id.startswith("guest_"):
-                return guest_id
+                try:
+                    uuid.UUID(guest_id[len("guest_"):])
+                    return guest_id
+                except ValueError:
+                    pass
         raise HTTPException(status_code=401, detail="Authentication token missing. Please log in first.")
     user_id = await _verify_supabase_jwt(credentials.credentials)
     if not user_id:

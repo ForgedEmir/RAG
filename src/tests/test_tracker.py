@@ -112,30 +112,29 @@ async def test_save_exchange_insere_correctement(mock_get_client):
     mock_client = MagicMock()
     mock_get_client.return_value = mock_client
 
-    # Mock _get_or_create_conversation: conversations.select -> no result -> insert
-    conv_select = MagicMock()
-    conv_select.data = []  # conversation n'existe pas encore
-    conv_insert = MagicMock()
-    conv_insert.data = [{"id": 99}]
-
-    # Must handle the two successive calls to table('conversations')
-    conversations_table = MagicMock()
-    conversations_table.select.return_value.eq.return_value.limit.return_value.execute = AsyncMock(return_value=conv_select)
-    conversations_table.insert.return_value.execute = AsyncMock(return_value=conv_insert)
+    # _get_or_create_conversation now calls the get_or_create_conversation
+    # RPC (Bug #8 fix - atomic INSERT ... ON CONFLICT instead of
+    # check-then-insert) instead of table("conversations").select()/insert().
+    conv_rpc = MagicMock()
+    conv_rpc.data = 99  # PostgREST returns a scalar-returning function's result directly
+    mock_client.rpc.return_value.execute = AsyncMock(return_value=conv_rpc)
 
     messages_table = MagicMock()
     messages_table.insert.return_value.execute = AsyncMock()
 
     def table_router(name):
-        if name == "conversations":
-            return conversations_table
         if name == "messages":
             return messages_table
         return MagicMock()
 
     mock_client.table.side_effect = table_router
 
-    await save_exchange(_VALID_SESSION, "Qui est Lucas ?", "Lucas est un guerrier.", "user-1")
+    # A valid UUID user_id, matching what auth.py now guarantees for real
+    # callers (Bug #7 fix) - _get_or_create_conversation's own safety-net
+    # check (Bug #8 fix) would otherwise reject a non-UUID string like the
+    # old "user-1" fixture before ever reaching the RPC call.
+    valid_user_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-user"))
+    await save_exchange(_VALID_SESSION, "Qui est Lucas ?", "Lucas est un guerrier.", valid_user_id)
 
     # Checks that 2 messages were inserted
     insert_call = messages_table.insert.call_args[0][0]

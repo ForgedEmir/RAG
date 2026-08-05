@@ -30,6 +30,37 @@ _trace_lock = asyncio.Lock()
 _feedback_events: deque = deque(maxlen=FEEDBACK_EVENTS_BUFFER_SIZE)
 _feedback_lock = asyncio.Lock()
 
+# WHY (Bug #4): _trace_context was process-local only. With WEB_CONCURRENCY
+# workers, a trace registered by the worker that answered /api/ask is
+# invisible to whichever worker later handles the feedback vote - roughly
+# 1/N of votes hit get_trace_context() and get {} back, which made the
+# ownership check in routes.py silently no-op (empty trace_owner short-
+# circuits the `if trace_owner and ...` check). Backing this with Redis
+# (same TTL as today's in-memory pruning) closes that gap; the in-memory
+# dict is kept as a fast same-worker cache, Redis is the shared fallback.
+_REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+_redis = None
+_redis_lock = asyncio.Lock()
+
+
+async def _get_redis():
+    global _redis
+    if _redis is not None:
+        return _redis
+    async with _redis_lock:
+        if _redis is None:
+            try:
+                from redis import asyncio as aioredis
+                _redis = aioredis.Redis.from_url(
+                    _REDIS_URL, decode_responses=True,
+                    socket_connect_timeout=5, socket_timeout=5,
+                )
+                await _redis.ping()
+            except Exception as e:
+                logger.warning(f"[TRACE] Redis unavailable: {e}")
+                _redis = None
+    return _redis
+
 async def _get_client():
     global _client
     if _client is not None:
@@ -101,23 +132,50 @@ async def register_trace_context(
         _trace_context[entry["trace_id"]] = entry
         await _prune_trace_context(now_ts)
 
+    try:
+        r = await _get_redis()
+        if r:
+            import json
+            await r.set(f"trace_ctx:{entry['trace_id']}", json.dumps(entry), ex=TRACE_CONTEXT_TTL_SECONDS)
+    except Exception as e:
+        logger.warning(f"[TRACE] Redis persist failed: {e}")
+
 
 async def get_trace_context(trace_id: str) -> dict:
     if not trace_id:
         return {}
+    key = str(trace_id)[:128]
     async with _trace_lock:
-        payload = _trace_context.get(str(trace_id)[:128])
-        if not payload:
-            return {}
-        return {
-            "trace_id": payload.get("trace_id", ""),
-            "question": payload.get("question", ""),
-            "answer": payload.get("answer", ""),
-            "session_id": payload.get("session_id", ""),
-            "user_id": payload.get("user_id", ""),
-            "langfuse_trace_id": payload.get("langfuse_trace_id", ""),
-            "created_at": payload.get("created_at", ""),
-        }
+        payload = _trace_context.get(key)
+
+    if not payload:
+        # Not in this worker's local cache - check Redis before giving up.
+        # This is what actually closes Bug #4: without this, any worker
+        # that didn't register the trace itself treats it as unknown, and
+        # the ownership check in routes.py fails open on unknown traces.
+        try:
+            r = await _get_redis()
+            if r:
+                raw = await r.get(f"trace_ctx:{key}")
+                if raw:
+                    import json
+                    payload = json.loads(raw)
+                    async with _trace_lock:
+                        _trace_context[key] = payload
+        except Exception as e:
+            logger.warning(f"[TRACE] Redis fetch failed: {e}")
+
+    if not payload:
+        return {}
+    return {
+        "trace_id": payload.get("trace_id", ""),
+        "question": payload.get("question", ""),
+        "answer": payload.get("answer", ""),
+        "session_id": payload.get("session_id", ""),
+        "user_id": payload.get("user_id", ""),
+        "langfuse_trace_id": payload.get("langfuse_trace_id", ""),
+        "created_at": payload.get("created_at", ""),
+    }
 
 
 async def record_feedback_event(
@@ -203,15 +261,36 @@ def _normalize_user_id(user_id: str) -> str:
     return user_id
 
 async def _get_or_create_conversation(client, session_id: str, user_id: str) -> Optional[int]:
+    # WHY (Bug #8): this used to be check-then-insert (_get_conv_id, then
+    # insert if not found) with no DB constraint behind it. Two concurrent
+    # /api/ask calls on the same session_id could both see "not found" and
+    # both insert, creating duplicate conversation rows with history split
+    # across them. get_or_create_conversation() (Postgres function, see
+    # docs/supabase_schema.sql) does this atomically via
+    # INSERT ... ON CONFLICT (session_id) at the DB level - Postgres
+    # serializes the conflict resolution, so no race window remains.
+    #
+    # This requires the conversations_session_id_key UNIQUE constraint to
+    # exist. On an existing deployment, run
+    # docs/migration_conversations_dedup.sql first (it de-duplicates any
+    # rows this race may have already produced before adding the
+    # constraint) - a bare ALTER TABLE would fail on existing duplicates.
     try:
         if not _is_valid_uuid(session_id):
             return None
-        cid = await _get_conv_id(client, session_id)
-        if cid:
-            return cid
         normalized_uid = _normalize_user_id(user_id)
-        inserted = await client.table("conversations").insert({"session_id": session_id, "user_id": normalized_uid}).execute()
-        return inserted.data[0]["id"] if inserted.data else None
+        if not _is_valid_uuid(normalized_uid):
+            # Guest ID (or other) that never normalized to a UUID. auth.py
+            # now rejects these at the door (Bug #7), so this should be
+            # unreachable for new sessions - kept as a safety net for
+            # already-established sessions predating that fix.
+            logger.warning(f"[MEMORY] _get_or_create_conversation: non-UUID user_id after normalization: {user_id!r}")
+            return None
+        result = await client.rpc(
+            "get_or_create_conversation",
+            {"p_session_id": session_id, "p_user_id": normalized_uid},
+        ).execute()
+        return result.data if isinstance(result.data, int) else None
     except Exception as e:
         logger.warning(f"[MEMORY] _get_or_create_conversation: {e}")
         return None
