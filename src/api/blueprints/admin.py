@@ -25,7 +25,17 @@ ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tar.bz2", ".tar.xz"}
 MAX_ARCHIVE_FILES = 50
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB
 DATA_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "sample"))
-_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,50}$")
+# WHY (Bug): was ASCII-only ([A-Za-z0-9._ -]), rejecting any accented
+# character (e, u, n with diacritics, etc.) with a hard 400 at upload time.
+# For a French-speaking customer base this rejects a large share of real
+# business filenames ("rapport_general.pdf", "facture_emise.pdf"...).
+# \w in a Python 3 str pattern already matches Unicode letters/digits/
+# underscore (verified: accepts accented names, still rejects RTL-override
+# U+202E, zero-width space U+200B, null bytes, and path separators - those
+# stay blocked by the checks above this regex and by \w's own category
+# exclusions). Length bumped from 50 to 200 chars; see the UTF-8 byte-length
+# guard below for the actual filesystem-safety limit.
+_SAFE_FILENAME_RE = re.compile(r"^[\w.() -]{1,200}$", re.UNICODE)
 
 _EXT_TO_MIME: dict[str, str] = {
     ".pdf":  "application/pdf",
@@ -54,6 +64,13 @@ def _sanitize_filename(raw_name: str) -> str:
     if ".." in name:
         return ""
     if not _SAFE_FILENAME_RE.match(name):
+        return ""
+    # WHY: most filesystems cap filenames at 255 BYTES, not characters.
+    # Accented/multi-byte names could pass the 200-char regex above yet
+    # still be too long once UTF-8 encoded, failing later with an opaque
+    # OSError instead of the clear "Invalid filename." this function
+    # already returns for other cases.
+    if len(name.encode("utf-8")) > 200:
         return ""
     return name
 
@@ -1032,28 +1049,6 @@ import secrets
 from datetime import datetime, timezone
 
 
-async def _ensure_tenants_table():
-    """Create B2B tables if they don't exist (idempotent)."""
-    try:
-        from src.monitoring.tracker import _get_client
-        supa = await _get_client()
-        if not supa:
-            return
-        schema_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "docs", "supabase_schema.sql")
-        if os.path.exists(schema_path):
-            with open(schema_path) as f:
-                sql = f.read()
-            for stmt in sql.split(";"):
-                stmt = stmt.strip()
-                if stmt and not stmt.startswith("--"):
-                    try:
-                        await supa.rpc("exec_sql", {"sql": stmt})
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-
 async def _get_tenant_for_user(user_id: str) -> dict | None:
     """Fetch the tenant associated with a user."""
     try:
@@ -1310,22 +1305,21 @@ async def _increment_usage(user_id: str, tokens_in: int = 0, tokens_out: int = 0
         if not tenant:
             return
         today = date.today().isoformat()
-        existing = await supa.table("usage_metrics").select("id, requests, tokens_input, tokens_output") \
-            .eq("tenant_id", tenant["id"]).eq("date", today).execute()
-        if existing.data:
-            row = existing.data[0]
-            await supa.table("usage_metrics").update({
-                "requests": row["requests"] + 1,
-                "tokens_input": row["tokens_input"] + tokens_in,
-                "tokens_output": row["tokens_output"] + tokens_out,
-            }).eq("id", row["id"]).execute()
-        else:
-            await supa.table("usage_metrics").insert({
-                "tenant_id": tenant["id"],
-                "date": today,
-                "requests": 1,
-                "tokens_input": tokens_in,
-                "tokens_output": tokens_out,
-            }).execute()
+        # WHY (Bug): this used to be SELECT current row -> +1 in Python ->
+        # UPDATE, a classic lost-update race under concurrent /api/ask
+        # calls for the same tenant/day. increment_usage() (Postgres
+        # function, see docs/supabase_schema.sql) does the whole
+        # read-modify-write atomically in one statement via
+        # INSERT ... ON CONFLICT (tenant_id, date) DO UPDATE SET
+        # requests = requests + delta, so no increment can be lost
+        # regardless of concurrency.
+        await supa.rpc("increment_usage", {
+            "p_tenant_id": tenant["id"],
+            "p_date": today,
+            "p_requests": 1,
+            "p_tokens_in": tokens_in,
+            "p_tokens_out": tokens_out,
+        }).execute()
     except Exception:
+        pass
         pass  # Fail-open — never blocks the response

@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from typing import Optional
 
 _LOG_REDACT = re.compile(
     r'(Bearer\s+)[A-Za-z0-9\-._~+/]+=*'
@@ -58,8 +59,24 @@ _locks_mutex              = threading.Lock()
 _executor                 = concurrent.futures.ThreadPoolExecutor(max_workers=BACKGROUND_WORKERS)
 
 
-def _get_user_lock(uid: str) -> threading.Lock:
-    # WHY: Pruning prevents unbounded memory growth in a multi-user environment.
+def _try_acquire_user_lock(uid: str) -> Optional[threading.Lock]:
+    """Get uid's lock and non-blocking-acquire it, atomically with respect
+    to pruning. Returns the acquired lock (caller must .release() it when
+    done), or None if it was already held by someone else.
+
+    WHY (Bug): the old _get_user_lock() returned a lock reference, and the
+    caller acquired it as a SEPARATE step right after. Pruning runs under
+    _locks_mutex too, but only during the get step - in the narrow window
+    between "get the lock object" and "acquire it", the pruner could
+    decide that same lock is currently unheld and evict it from the dict.
+    A second caller arriving after the eviction would then get a BRAND
+    NEW lock object for the same uid (defaultdict auto-creates one) -
+    two different Lock objects both nominally guarding uid's critical
+    section, breaking mutual exclusion. Doing get+acquire as one
+    operation under the same mutex as pruning closes that window: by the
+    time this function returns an acquired lock, pruning cannot have
+    touched it in between.
+    """
     with _locks_mutex:
         if len(_user_locks) >= MAX_LOCK_CACHE_SIZE and uid not in _user_locks:
             removed = 0
@@ -70,15 +87,16 @@ def _get_user_lock(uid: str) -> threading.Lock:
                     lock.release()
                     del _user_locks[key]
                     removed += 1
-        return _user_locks[uid]
+        lock = _user_locks[uid]
+        return lock if lock.acquire(blocking=False) else None
 
 
 async def _run_background_summary(uid: str, history: list, tenant_id: str = "") -> None:
     # WHY: Non-blocking lock ensures only one summary task runs per user.
     # tenant_id is passed through to get_user_summary/save_user_summary so the
     # summary is scoped to the tenant (T7 leak fix, no DB migration).
-    lock = _get_user_lock(uid)
-    if not lock.acquire(blocking=False):
+    lock = _try_acquire_user_lock(uid)
+    if lock is None:
         return
     try:
         old_summary = await get_user_summary(uid, tenant_id=tenant_id)

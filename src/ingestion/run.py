@@ -663,16 +663,32 @@ def _run_async(coro):
     """Helper to run async code from sync code (thread pool)."""
     import asyncio
     try:
-        # In a thread without an event loop (asyncio.to_thread) — create a dedicated loop
-        loop = asyncio.new_event_loop()
-        try:
-            return loop.run_until_complete(coro)
-        finally:
-            loop.close()
+        return asyncio.run(coro)
     except Exception:
         # Silent fallback — the cache must not block indexing
         try:
             coro.close()
+        except Exception:
+            pass
+        return None
+    finally:
+        # WHY (Bug): src.caching.semantic_cache._get_redis() is a
+        # module-level singleton whose aioredis client (and underlying
+        # connection pool) binds to whichever event loop is current when
+        # first created. asyncio.run() above creates a brand new loop and
+        # destroys it on every call, so a singleton created inside one
+        # call is bound to a loop that no longer exists by the time the
+        # NEXT call tries to reuse it - the classic "attached to a
+        # different loop" asyncio pitfall. In practice this meant
+        # semantic-cache invalidation after reindexing could silently
+        # fail on repeated calls (swallowed by the except Exception
+        # above), leaving stale cached answers served after a document
+        # update. Resetting the singleton here forces a fresh client
+        # (bound to whatever loop is current) on the next call - a cheap
+        # reconnect, and only paid on reindex events, not per request.
+        try:
+            from src.caching import semantic_cache
+            semantic_cache._redis = None
         except Exception:
             pass
 

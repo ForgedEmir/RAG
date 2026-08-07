@@ -98,6 +98,29 @@ CREATE TABLE IF NOT EXISTS usage_metrics (
 
 CREATE INDEX idx_usage_tenant_date ON usage_metrics(tenant_id, date);
 
+-- WHY (Bug): _increment_usage() used to SELECT the current row, add 1 in
+-- Python, then UPDATE - a classic lost-update race. Two concurrent
+-- /api/ask calls for the same tenant/day can both read requests=5 and
+-- both write requests=6, losing one increment. This directly undercounts
+-- usage-based billing. UNIQUE(tenant_id, date) already existed on this
+-- table, so no dedup migration is needed here (unlike the conversations
+-- fix) - INSERT ... ON CONFLICT DO UPDATE ... SET x = x + delta is
+-- atomic at the Postgres level regardless of how many concurrent callers
+-- hit it.
+CREATE OR REPLACE FUNCTION increment_usage(
+    p_tenant_id UUID, p_date DATE, p_requests INT, p_tokens_in BIGINT, p_tokens_out BIGINT
+)
+RETURNS void AS $$
+BEGIN
+    INSERT INTO usage_metrics (tenant_id, date, requests, tokens_input, tokens_output)
+    VALUES (p_tenant_id, p_date, p_requests, p_tokens_in, p_tokens_out)
+    ON CONFLICT (tenant_id, date) DO UPDATE SET
+        requests      = usage_metrics.requests + EXCLUDED.requests,
+        tokens_input  = usage_metrics.tokens_input + EXCLUDED.tokens_input,
+        tokens_output = usage_metrics.tokens_output + EXCLUDED.tokens_output;
+END;
+$$ LANGUAGE plpgsql;
+
 
 -- =========================
 -- CONVERSATIONS (sessions utilisateur)

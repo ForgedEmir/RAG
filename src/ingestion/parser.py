@@ -18,6 +18,10 @@ from typing import Optional, Any, Dict, List
 logger = logging.getLogger(__name__)
 
 _LLAMA_API_KEY = os.getenv("LLAMA_CLOUD_API_KEY")
+# WHY (Bug): bounds how long OCR can run on a single PDF before giving up,
+# since this executes inside index_data()'s global _index_lock (see
+# _parse_pdf_ocr below).
+OCR_TIMEOUT_SECONDS = int(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 
 # Formula error values to filter out in Excel cells
 _FORMULA_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#N/A", "#NAME?", "#NULL!", "#NUM!"}
@@ -104,7 +108,15 @@ def _parse_pdf_ocr(filepath: str) -> Optional[str]:
     try:
         from pdf2image import convert_from_path
         import pytesseract
-        images = convert_from_path(filepath)
+        # WHY (Bug): this runs inside index_data()'s global _index_lock,
+        # which every tenant's ingestion waits on. Without a timeout, one
+        # tenant uploading a large scanned PDF (e.g. 200 pages) can hold
+        # that lock - and therefore block ingestion for every other
+        # tenant - for minutes. OCR_TIMEOUT_SECONDS bounds the damage: a
+        # PDF that takes too long is skipped rather than stalling the
+        # whole platform, matching the existing "best-effort, log and
+        # move on" pattern already used for OCR/parsing failures here.
+        images = convert_from_path(filepath, timeout=OCR_TIMEOUT_SECONDS)
         text_parts = []
         for img in images:
             page_text = pytesseract.image_to_string(img)
@@ -115,7 +127,7 @@ def _parse_pdf_ocr(filepath: str) -> Optional[str]:
         logger.debug("OCR libraries not available (pdf2image, pytesseract).")
         return None
     except Exception as e:
-        logger.warning(f"OCR failed for {filepath}: {e}")
+        logger.warning(f"OCR failed or timed out for {filepath}: {e}")
         return None
 
 
