@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from src.api.auth import get_current_user, get_tenant_id, get_tenant_join_date, require_monitoring
-from src.api.limiter import limiter
+from src.api.limiter import limiter, scaled_limit, IS_DEGRADED
 from src.api.blueprints.admin import admin_router
 from src.api.blueprints.media import media_router
 from src.api.blueprints.monitoring_bp import monitoring_router
@@ -184,6 +184,13 @@ async def health_check():
         "llm_key":      bool(os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")),
         "bm25_corpus":  os.path.exists(BM25_CORPUS_FILE),
         "vector_memory": os.getenv("VECTOR_MEMORY_ENABLED", "false").lower() != "false",
+        # WHY (Bug, follow-up to Bug #5): IS_DEGRADED means Redis was
+        # configured but unreachable after retries, so this worker's rate
+        # limiter fell back to memory:// - scaled_limit() compensates the
+        # configured limits, but this should still be visible/alertable
+        # rather than silent, since it signals Redis itself needs
+        # attention regardless of the compensation.
+        "rate_limiter_degraded": IS_DEGRADED,
     }
     try:
         get_qdrant().get_collections()
@@ -207,7 +214,10 @@ async def health_check():
     except Exception:
         checks["redis"] = False
 
-    is_healthy = all(v for k, v in checks.items() if k not in ("vector_memory", "redis"))
+    is_healthy = (
+        all(v for k, v in checks.items() if k not in ("vector_memory", "redis", "rate_limiter_degraded"))
+        and not checks["rate_limiter_degraded"]
+    )
     return JSONResponse(
         {"status": "ok" if is_healthy else "degraded", "checks": checks},
         status_code=200 if is_healthy else 207,
@@ -215,7 +225,7 @@ async def health_check():
 
 
 @router.get("/api/auth/config")
-@limiter.limit("20/minute")
+@limiter.limit(scaled_limit("20/minute"))
 async def get_auth_config(request: Request):
     return {
         "supabase_url":      os.getenv("SUPABASE_URL", ""),
@@ -236,7 +246,7 @@ async def get_user_identity(user_id: str = Depends(get_current_user)):
 
 
 @router.post("/api/ask")
-@limiter.limit("2/5seconds;30/minute;500/day")
+@limiter.limit(scaled_limit("2/5seconds;30/minute;500/day"))
 async def ask_oracle(request: Request, body: AskBody, user_id: str = Depends(get_current_user)):
     trace_id = str(uuid.uuid4())
     req_id  = trace_id[:8]
@@ -540,7 +550,7 @@ async def submit_feedback_vote(body: FeedbackVoteBody, user_id: str = Depends(ge
 
 
 @router.post("/api/reindex")
-@limiter.limit("5/hour")
+@limiter.limit(scaled_limit("5/hour"))
 async def trigger_reindex(request: Request, body: ReindexBody):
     require_monitoring(request)
     try:

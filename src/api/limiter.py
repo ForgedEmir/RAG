@@ -78,7 +78,53 @@ def _resolve_storage_uri() -> str:
     logger.warning(f"Redis unavailable for rate limiting after {attempts} attempts, falling back to memory: {last_exc}")
     return DEFAULT_STORAGE
 
-limiter = Limiter(key_func=_get_key, storage_uri=_resolve_storage_uri())
+_storage_uri = _resolve_storage_uri()
+limiter = Limiter(key_func=_get_key, storage_uri=_storage_uri)
+
+# WHY (Bug, follow-up to the earlier retry fix): the retry above closes the
+# boot-race, but if Redis is STILL unreachable after all retries, the
+# worker silently runs on memory:// for its whole life. In multi-worker
+# mode, slowapi/limits keeps a SEPARATE in-memory counter per worker
+# process, so the effective aggregate limit becomes WEB_CONCURRENCY times
+# looser than configured (e.g. 2 workers -> /api/ask's "500/day" becomes
+# 1000/day in practice) - directly defeating LLM cost control.
+#
+# Crashing the process on this (as a first instinct suggests) was
+# considered and rejected: it trades a *partial* degradation (slightly
+# looser cost ceiling, product still works) for a *complete* one (product
+# fully down for every tenant) for as long as Redis stays unreachable -
+# worse for a B2B product positioned on reliability. Instead:
+#  1. scaled_limit() below divides each configured limit by WEB_CONCURRENCY
+#     when degraded, so N workers x (limit/N) ~= the originally intended
+#     aggregate ceiling - directly fixes the cost-control concern without
+#     an outage.
+#  2. IS_DEGRADED is surfaced on /health (see routes.py) so this is loud
+#     and actionable (alerting, ops dashboards) instead of a log line that
+#     can go unnoticed.
+WEB_CONCURRENCY = max(1, int(os.getenv("WEB_CONCURRENCY", "1") or "1"))
+IS_DEGRADED = bool(os.getenv("REDIS_URL", "").strip()) and _storage_uri == DEFAULT_STORAGE
+
+if IS_DEGRADED and WEB_CONCURRENCY > 1:
+    logger.warning(
+        f"[LIMITER] Running degraded on memory:// with WEB_CONCURRENCY="
+        f"{WEB_CONCURRENCY} - rate limits below are being scaled down "
+        f"accordingly to keep the aggregate ceiling intact."
+    )
+
+
+def scaled_limit(spec: str) -> str:
+    """Return `spec` unchanged in the normal case. When degraded to
+    memory:// storage with more than one worker, divide each numeric limit
+    in `spec` by WEB_CONCURRENCY (floored, minimum 1 per clause) so that
+    WEB_CONCURRENCY independent per-worker counters still add up to
+    roughly the originally configured aggregate limit."""
+    if not (IS_DEGRADED and WEB_CONCURRENCY > 1):
+        return spec
+    import re as _re
+    def _scale_clause(m):
+        count = max(1, int(m.group(1)) // WEB_CONCURRENCY)
+        return f"{count}/{m.group(2)}"
+    return _re.sub(r"(\d+)/(\w+)", _scale_clause, spec)
 
 async def rate_limit_handler(request: Request, exc: Exception) -> JSONResponse:
     # WHY: this handler is now async so we can `await` the async track() call.

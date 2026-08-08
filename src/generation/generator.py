@@ -306,9 +306,11 @@ async def stream_response(question: str, passages: List[str], sources: List[str]
         (_llm_fallback, _fallback_model, "fallback"),
     ]
 
+    primary_yielded_any = False
     try:
         async for chunk in _llm.astream(messages, config={"callbacks": cb}):
             if chunk.content:
+                primary_yielded_any = True
                 yield chunk.content
     except Exception as primary_err:
         err_str = str(primary_err).lower()
@@ -325,6 +327,29 @@ async def stream_response(question: str, passages: List[str], sources: List[str]
             )
 
         last_err = primary_err
+
+        # WHY (Bug): restarting the fallback "from scratch" after the
+        # primary has ALREADY streamed content to the client produces
+        # duplicated/garbled text - SSE chunks are flushed to the browser
+        # as they're yielded and can't be un-sent, so the client ends up
+        # seeing "partial answer" immediately followed by "full answer"
+        # concatenated together. This is not a rare edge case - it's
+        # exactly the scenario the fallback exists for (primary
+        # rate-limited or timing out mid-generation). Restarting from
+        # scratch is only safe when nothing has been shown to the user
+        # yet, i.e. primary_yielded_any is False.
+        if primary_yielded_any:
+            logger.warning(
+                f"[FALLBACK] Cerebras failed after already streaming content - "
+                f"not restarting from scratch (would duplicate text seen by the "
+                f"client). Ending the stream with an interruption notice instead."
+            )
+            if model_used is not None:
+                model_used[0] = f"{_primary_model} [interrupted]"
+            await _track_fallback(_primary_model, f"{_primary_model} [interrupted]", last_err)
+            yield " [Reponse interrompue - veuillez reessayer votre question.]"
+            return
+
         for fb_llm, fb_model, fb_label in _fallback_chain:
             if fb_llm is None:
                 continue
