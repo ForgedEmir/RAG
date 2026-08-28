@@ -1,18 +1,20 @@
-# Oracle LoreKeeper
-
 <div align="center">
 
-**Production-grade RAG backend for game lore — Aethelgard Online**
+# RAG — Accounting Intelligence 📊
 
-![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)
-![Qdrant](https://img.shields.io/badge/Vector_DB-Qdrant-EA4335?logo=qdrant&logoColor=white)
-![Redis](https://img.shields.io/badge/Cache-Redis-D82C20?logo=redis&logoColor=white)
-![Supabase](https://img.shields.io/badge/Auth_%26_Data-Supabase-3FCF8E?logo=supabase&logoColor=white)
-![Cerebras](https://img.shields.io/badge/LLM-Cerebras-FF6B35)
+### Production-grade RAG for accounting professionals
 
-*Hybrid retrieval · SSE streaming · Multi-user · Security layers · MCP integration*
+[![Python](https://img.shields.io/badge/Python-3.11+-1e3a5f?logo=python&logoColor=white&style=for-the-badge)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white&style=for-the-badge)](https://fastapi.tiangolo.com)
+[![Qdrant](https://img.shields.io/badge/Vector_DB-Qdrant-EA4335?style=for-the-badge)](https://qdrant.tech)
+[![Cerebras](https://img.shields.io/badge/LLM-Cerebras-FF6B35?style=for-the-badge)](https://cerebras.ai)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white&style=for-the-badge)](https://docker.com)
+[![MCP](https://img.shields.io/badge/MCP-Protocol-7C3AED?style=for-the-badge)](https://modelcontextprotocol.io)
+[![License: MIT](https://img.shields.io/badge/License-MIT-cc8a3d?style=for-the-badge)](LICENSE)
+
+`#rag` `#accounting` `#tax` `#fastapi` `#qdrant` `#cerebras` `#mcp` `#ai`
+
+*No PyTorch · No GPU needed · Config-driven · Traceable pipeline*
 
 </div>
 
@@ -20,213 +22,204 @@
 
 ## Overview
 
-Oracle LoreKeeper is a retrieval-augmented generation (RAG) system that answers player questions about the lore of **Aethelgard Online**. It retrieves grounded, source-backed answers from indexed game documents, streams them in real time, and integrates directly into Minecraft via a Paper plugin.
+A production-grade **Retrieval-Augmented Generation (RAG)** engine built for accounting professionals. Ask a question about tax legislation, accounting standards, or Peppol compliance — the system searches your indexed documents and streams a sourced answer in real time.
 
-**Key design principles:**
-- Single, clean answer pipeline (`POST /api/ask`)
-- No PyTorch runtime — all embeddings/reranking via ONNX (FastEmbed)
-- Config-driven: every provider, model, and feature flag is an environment variable
-- Production-ready: rate limiting, semantic cache, security validation, monitoring dashboard
+**Why accounting?**
+
+| Problem | Solution |
+|---|---|
+| LLMs hallucinate answers on fiscal law | Hybrid retrieval (vector + BM25) + reranking + source citations |
+| Slow responses break workflow | Cerebras inference (~500ms) + Redis semantic cache + SSE streaming |
+| Regulations change yearly (Peppol, VAT, etc.) | Re-index on demand, no fine-tuning |
+| Multiple clients, multiple files | User memory summaries + session history + Supabase auth |
+| Production reliability | Rate limiting, PII masking, monitoring dashboard |
 
 ---
 
-## Stack at a Glance
+## Architecture
 
-| Layer | Technology | Notes |
+```
+┌─────────────┐     ┌──────────────────────────────────────────────┐
+│   Client     │     │                  RAG Engine                   │
+│  (React /   │────▶│                                              │
+│   API)       │     │  POST /api/ask → Auth → PII → Security      │
+└─────────────┘     │                   ↓                          │
+                    │         ┌──────────────┐                     │
+┌─────────────┐     │         │ Semantic     │ (cache hit → return)│
+│  MCP Client  │────▶│         │ Cache (Redis) │                     │
+│(Claude, etc.)│     │         └──────┬───────┘                     │
+└─────────────┘     │                ↓ (miss)                      │
+                    │         ┌────────────────┐                    │
+                    │         │ Parallel       │                    │
+                    │         │ Context Fetch  │ ← conversation     │
+                    │         │                │ ← user memory      │
+                    │         │                │ ← vector memories  │
+                    │         └───────┬────────┘                    │
+                    │                 ↓                             │
+                    │         ┌────────────────┐                    │
+                    │         │ Hybrid Retrieval│ ← Qdrant + BM25   │
+                    │         │ → RRF fusion   │ ← reranker        │
+                    │         │ → HyDE fallback│                    │
+                    │         └───────┬────────┘                    │
+                    │                 ↓                             │
+                    │         ┌────────────────┐                    │
+                    │         │  LLM (Cerebras │                    │
+                    │         │  / Groq)       │ → SSE stream       │
+                    │         └────────────────┘                    │
+                    │                 ↓                             │
+                    │         Background: cache · persist · track   │
+                    └──────────────────────────────────────────────┘
+```
+
+---
+
+## Stack
+
+| Layer | Technology | Why |
 |---|---|---|
-| API | FastAPI + Gunicorn/Uvicorn | Async, streaming, self-documenting |
-| Vector DB | Qdrant | Cloud or local mode |
-| Embeddings | FastEmbed ONNX | Multilingual MiniLM (384-dim) — no GPU required |
-| Reranker | FastEmbed ONNX | Xenova/ms-marco cross-encoder — smart activation |
-| Lexical search | BM25 (rank-bm25) | French stopword support |
-| LLM Primary | Cerebras (`llama3.1-8b`) | ~500 ms, fast inference |
-| LLM Fallback | Groq (`llama-3.3-70b-versatile`) | Auto-activated on 429s |
-| Auth & events | Supabase | PostgreSQL-backed, JWT auth |
-| Cache & limits | Redis + SlowAPI | Semantic cache + per-user rate limiting |
-| Frontend | React + Vite + Tailwind | Served statically by FastAPI |
-| Observability | Langfuse (optional) | Full pipeline tracing |
-| Security | Lakera Guard (optional) + regex chunk checks | Injection detection, PII masking |
-| Quality | Langfuse | LLM-as-Judge, pipeline tracing, evaluation scores |
-
----
-
-## Request Lifecycle
-
-```
-Client → POST /api/ask
-          │
-          ├── Auth (JWT or guest)
-          ├── PII masking
-          ├── Security validation (Lakera Guard, optional)
-          ├── Semantic cache lookup  ──► cached? return immediately
-          │
-          ├── Parallel context fetch
-          │   ├── Conversation history (last 5 exchanges)
-          │   ├── User summary (150-word LLM-generated profile)
-          │   └── Vector memories (semantic similarity)
-          │
-          ├── Query reformulation (optional, makes question self-contained)
-          │
-          ├── Hybrid retrieval
-          │   ├── Vector search (Qdrant)
-          │   ├── BM25 fallback (if vector signal weak)
-          │   ├── RRF fusion
-          │   ├── Smart rerank (cross-encoder, conditionally activated)
-          │   └── HyDE fallback (hypothetical doc embeddings, if low score)
-          │
-          ├── LLM generation → SSE stream to client
-          │
-          └── Background: persist · cache · track · update memory
-```
+| **API** | FastAPI + Gunicorn/Uvicorn | Async, SSE streaming, auto-docs |
+| **Vector DB** | Qdrant | Cloud-native, fast, great filtering |
+| **Embeddings** | FastEmbed ONNX (MiniLM 384d) | No GPU, no PyTorch, 5ms inference |
+| **Reranker** | FastEmbed ONNX (cross-encoder) | Conditional activation — smart rerank |
+| **Lexical** | BM25 (rank-bm25) | French stopwords, recovers vector misses |
+| **LLM** | Cerebras (llama3.1-8b) / Groq fallback | ~500ms inference, auto-failover |
+| **Auth** | Supabase (PostgreSQL + JWT) | Serverless, row-level security |
+| **Cache** | Redis + SlowAPI | Semantic cache + rate limiting |
+| **Security** | Lakera Guard + regex PII mask | Injection detection, GDPR compliance |
+| **Frontend** | React + Vite + Tailwind | Static, served by FastAPI |
+| **Monitoring** | Langfuse | LLM-as-Judge, full trace → eval score |
+| **Integration** | MCP Server (stdio/SSE) | Claude Desktop, Cursor, any MCP client |
+| **Deploy** | Docker + Coolify | 2-command startup, zero-downtime |
 
 ---
 
 ## Quickstart
 
-### Prerequisites
+### Requirements
 
-- Docker
-- API keys: Cerebras (LLM), Qdrant (vector DB), Supabase (auth/data)
-
-### 1. Clone & configure
+- Python 3.11+, Node.js 18+, Docker (optional)
 
 ```bash
-git clone <repo-url>
-cd Oracle-LoreKeeper
+git clone https://github.com/ForgedEmir/RAG.git
+cd RAG
 
+# Backend
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+
+# Frontend
+cd src/frontend-react && npm install && npm run build && cd ../..
+
+# Configure
 cp .env.example .env
-# Edit .env — minimum required keys:
-# LLM_API_KEY, QDRANT_URL, QDRANT_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+# → Set LLM_API_KEY, QDRANT_URL, QDRANT_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+
+# Run
+python main.py
+# → http://localhost:8000
 ```
 
-See [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md) for full environment variable reference.
-
-### 2. Start
+### Docker (production)
 
 ```bash
 docker compose up --build
-# → API + frontend at http://localhost:8000
-# → MCP server at http://localhost:8001
+# → API:8000  ·  MCP:8001
 ```
 
-**Makefile shortcuts:**
+### Makefile
+
 ```bash
-make docker-up   # Build and start (detached)
-make docker-down # Stop
-make index       # Force reindex (runs inside the container)
-make test        # Unit tests (runs inside the container)
+make setup      # First-time setup
+make run        # Dev server
+make docker-up  # Production
+make test       # 45+ unit tests
+make index      # Force reindex
 ```
 
 ---
 
 ## API Endpoints
 
-| Endpoint | Method | Auth | Description |
+| Endpoint | Method | Auth | Purpose |
 |---|---|---|---|
-| `/health` | GET | — | Component health check |
-| `/api/ask` | POST | JWT / guest | Main RAG endpoint (SSE stream) |
-| `/api/feedback` | POST | JWT / guest | Submit rating (1–5) |
-| `/api/auth/config` | GET | — | Supabase public config |
-| `/api/auth/me` | GET | JWT | Current user ID |
-| `/api/swagger` | GET | — | OpenAPI Swagger UI |
-| `/api/redoc` | GET | — | OpenAPI ReDoc UI |
-| `/api/feedback/vote` | POST | JWT / guest | Submit thumbs up/down (-1 / +1) by trace_id |
-| `/api/conversations` | GET | JWT / guest | Get conversation history for a session |
-| `/api/conversations/list` | GET | JWT / guest | List all conversations for current user |
-| `/api/conversations/messages` | GET | JWT / guest | Get raw messages for a session |
-| `/api/conversations` | DELETE | JWT / guest | Delete conversation history |
-| `/api/reindex` | POST | monitoring key | Force reindex of data/sample/ |
-| `/api/monitoring/stats` | GET | monitoring key | Global usage statistics |
-| `/api/monitoring/pipeline` | GET | monitoring key | Retrieval pipeline details |
-| `/api/monitoring/features` | GET | monitoring key | Full feature health dashboard |
-| `/api/monitoring/reformulation` | GET / POST | monitoring key | Read / toggle reformulation |
-| `/api/monitoring/reformulation/history` | GET | monitoring key | Last 20 reformulations |
-| `/api/monitoring/search-switches` | GET | monitoring key | Current search config (read-only) |
-| `/api/monitoring/runtime-profile` | GET | monitoring key | Active profile (fast / balanced / quality) |
-| `/api/monitoring/contextual-retrieval` | GET | monitoring key | % of chunks with doc_summary enrichment |
-| `/api/monitoring/user-memories` | GET | monitoring key | Last 20 user memory summaries |
-| `/api/monitoring/feedbacks` | GET | monitoring key | Recent feedback events |
-| `/api/monitoring/pii` | GET | monitoring key | PII masking history |
-| `/api/monitoring/logs` | GET | monitoring key | In-memory system log buffer |
-| `/api/cache/stats` | GET | monitoring key | Semantic cache statistics |
+| `/api/ask` | POST | JWT/guest | **Main RAG endpoint** — SSE stream |
+| `/api/feedback/vote` | POST | JWT/guest | Thumbs up/down by trace_id |
+| `/api/conversations` | GET/DELETE | JWT/guest | Session conversation history |
+| `/api/monitoring/stats` | GET | monitoring key | Global usage & pipeline health |
+| `/api/cache/stats` | GET | monitoring key | Semantic cache hit rates |
 | `/api/admin/sources` | GET | monitoring key | Indexed source files |
-| `/api/admin/delete` | DELETE | monitoring key | Remove a source file |
-| `/api/upload` | POST | JWT | Upload a document or archive for ingestion |
-| `/api/admin/upload` | POST | monitoring key | Admin upload (document or archive) |
+| `/health` | GET | — | Component health check |
+| *+ 9 more* | | | See full docs |
 
-**Supported upload formats:**
-Documents: `.pdf` `.docx` `.doc` `.xlsx` `.csv` `.txt` `.md` `.json` `.xml`
-Archives: `.zip` `.tar.gz` `.tar.bz2` `.tar.xz` — contents are extracted and each valid document ingested individually.
-Limits: 500 KB per document (env: `MAX_UPLOAD_SIZE_KB`), 50 MB per archive (env: `MAX_ARCHIVE_SIZE_MB`), 100 MB uncompressed, 50 files per archive.
-
-**Request body for `/api/ask`:**
+**Request:**
 ```json
+POST /api/ask
 {
-  "question": "Who is Alaric the Fallen?",
+  "question": "What is the VAT rate for renovation work in Belgium?",
   "session_id": "uuid-v4",
-  "user_id": "guest_uuid-v4"
+  "user_id": "accountant_uuid"
 }
 ```
 
-**Response:** Server-Sent Events stream
+**Response:** Server-Sent Events
 ```
-data: {"type": "text", "text": "Alaric was..."}
-data: {"type": "text", "text": " a general who..."}
+data: {"type": "text", "text": "The reduced VAT rate of 6% applies to renovation..."}
 data: {"type": "done", "trace_id": "...", "model": "llama3.1-8b"}
 ```
 
 ---
 
+## Accounting use cases
+
+| Domain | Example question |
+|---|---|
+| **VAT** | "What rate applies to catering in Belgium?" |
+| **Peppol** | "Which businesses are affected by the Peppol mandate in 2026?" |
+| **Social** | "What is the 2026 self-employed income cap?" |
+| **Tax** | "How do I declare capital gains on share sales?" |
+| **Accounting** | "What are the depreciation rules for fixed assets?" |
+| **GDPR** | "What mandatory information must appear on a B2B invoice?" |
+
+---
+
+## Key design decisions
+
+- **No PyTorch runtime** → All embeddings/reranking via ONNX (FastEmbed). Small Docker image, no GPU.
+- **Config-driven** → Every provider, model and feature flag is an env var. No hardcoded secrets.
+- **HyDE + BM25 fallbacks** → If vector retrieval score is weak, it tries hypothetical document embeddings and lexical search before giving up.
+- **Smart rerank** → Cross-encoder only activates when the top-1 vector score is below threshold. Saves latency when the primary result is already good.
+- **Single answer pipeline** → One endpoint (`/api/ask`) does everything. Simple to integrate, simple to monitor.
+
+---
+
 ## Testing
 
-**Unit suite:**
 ```bash
-docker compose exec app pytest src/test-unitaires -q
-```
+# All unit tests (45+)
+python -m pytest src/test-unitaires -q
 
-**Targeted run after retrieval changes:**
-```bash
-docker compose exec app pytest src/test-unitaires/test_search.py src/test-unitaires/test_routes.py -q
-```
+# Search-specific (after retrieval changes)
+python -m pytest src/test-unitaires/test_search.py -q
 
-**Load tests (opt-in):**
-```bash
-docker compose exec -e RUN_LOAD_TESTS=true app pytest src/test-unitaires/test_load.py -q
-```
-
-**Locust load testing:**
-```bash
-set LOCUST_BEARER_TOKEN=<your_jwt>
+# Load testing with Locust
 locust -f src/test-unitaires/locustfile.py --host http://localhost:8000
 ```
 
 ---
 
-## MCP Server
+## MCP integration
 
-Oracle LoreKeeper exposes a [Model Context Protocol](https://modelcontextprotocol.io) server, allowing any MCP-compatible client (Claude Desktop, Cursor, etc.) to query the lore knowledge base directly as a tool.
+Claude Desktop, Cursor, or any MCP client can query the system directly.
 
-**Start the server:**
-```bash
-# Stdio mode (local, embedded in client)
-python src/mcp_server.py
-
-# SSE mode (remote, network-accessible)
-export MCP_TRANSPORT=sse
-export MCP_PORT=8001
-python src/mcp_server.py
-```
-
-**Claude Desktop config** (`%APPDATA%\Claude\claude_desktop_config.json`):
 ```json
 {
   "mcpServers": {
-    "lorekeeper": {
+    "rag-accounting": {
       "command": "python",
-      "args": ["C:/path/to/mcp_server.py"],
+      "args": ["/path/to/mcp_server.py"],
       "env": {
-        "LLM_API_KEY": "csk_...",
-        "QDRANT_URL": "https://...",
+        "LLM_API_KEY": "...",
+        "QDRANT_URL": "...",
         "QDRANT_API_KEY": "..."
       }
     }
@@ -234,69 +227,48 @@ python src/mcp_server.py
 }
 ```
 
-Once configured, Claude can invoke the Oracle knowledge base as a tool during any conversation.
-
 ---
 
-## Production Profile
-
-Recommended `.env` settings for deployment:
+## Production profile
 
 ```env
-APP_ENV=production
-ENV=production
 RAG_PROFILE=balanced
-
 WEB_CONCURRENCY=2
-BACKGROUND_MAX_WORKERS=8
-GUNICORN_TIMEOUT=120
-GUNICORN_GRACEFUL_TIMEOUT=30
-GUNICORN_KEEPALIVE=10
-
 REDIS_URL=redis://redis:6379
-
-EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
 QDRANT_VECTOR_SIZE=384
-FASTEMBED_CACHE_PATH=/app/fastembed_cache
-HF_TOKEN=hf_xxx
 RERANKER_ENABLED=true
-SMART_RERANK_ENABLED=true
-RERANKER_MODEL=Xenova/ms-marco-MiniLM-L-6-v2
-RERANKER_MAX_INPUT=4
-
 HYDE_ENABLED=true
-HYDE_TIMEOUT_SECONDS=3.5
-MAX_RESPONSE_SECONDS=10
-
-QDRANT_AUTO_RECREATE_ON_DIM_MISMATCH=true
+SMART_RERANK_ENABLED=true
 ```
 
-For stable model downloads and startup speed in production:
-
-1. Set `HF_TOKEN` in your deployment environment.
-2. Keep `FASTEMBED_CACHE_PATH` on a persistent volume (example path: `/app/fastembed_cache`).
+Full reference → [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md)
 
 ---
 
-## Repo Hygiene
+## Documentation
 
-- `.env` and `.env.*` are git-ignored
-- `.env.example` is versioned with all variables documented
-- No hardcoded API keys or base URLs anywhere in the codebase
-
-## CI/CD Status
-
-No CI/CD workflow is currently configured in this repository.
+- [Architecture & deployment guide](docs/DOCUMENTATION.md)
+- [API reference](docs/docs.html)
+- [Supabase schema](docs/supabase_schema.sql)
+- [Architecture diagram](docs/architecture-complete.mmd)
 
 ---
 
-## Full Documentation
+## Contributing
 
-See [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md) for:
-- Detailed architecture per component
-- Full environment variable reference
-- Deployment checklist (Coolify)
-- Ingestion pipeline deep-dive
-- Security layers explained
-- Troubleshooting guide
-- MCP server setup
+| Resource | Description |
+|---|---|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, workflow, PR process |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting |
+| [LICENSE](LICENSE) | MIT — free to use, modify, distribute |
+
+---
+
+<div align="center">
+
+**RAG** — Production-grade retrieval-augmented generation for accounting.
+
+[![GitHub](https://img.shields.io/badge/GitHub-ForgedEmir-181717?logo=github)](https://github.com/ForgedEmir)
+
+</div>
