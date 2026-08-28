@@ -108,7 +108,7 @@ python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
 # Frontend
-cd src/frontend-react && npm install && npm run build && cd ../..
+cd frontend && npm install && npm run build && cd ..
 
 # Configure
 cp .env.example .env
@@ -196,13 +196,13 @@ data: {"type": "done", "trace_id": "...", "model": "llama3.1-8b"}
 
 ```bash
 # All unit tests (45+)
-python -m pytest src/test-unitaires -q
+python -m pytest src/tests -q
 
 # Search-specific (after retrieval changes)
-python -m pytest src/test-unitaires/test_search.py -q
+python -m pytest src/tests/test_search.py -q
 
 # Load testing with Locust
-locust -f src/test-unitaires/locustfile.py --host http://localhost:8000
+locust -f src/tests/locustfile.py --host http://localhost:8000
 ```
 
 ---
