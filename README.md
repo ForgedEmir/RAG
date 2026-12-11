@@ -1,6 +1,12 @@
-<div align="center">
+![Accounting RAG](.github/assets/banner.png)
 
-# RAG — Accounting Intelligence 📊
+# Accounting RAG
+
+Accounting assistant with sourced answers, hybrid vector and BM25 retrieval, streamed responses, and an MCP server.
+
+![Language Python](https://img.shields.io/badge/Language-Python-334155?style=flat-square) [![License MIT](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE) ![Status Team project](https://img.shields.io/badge/Status-Team%20project-1e40af?style=flat-square)
+
+<div align="center">
 
 ### Production-grade RAG for accounting professionals
 
